@@ -38,8 +38,8 @@ const FACES: FaceDef[] = [
   { axis: 2, dir: -1, uAxis: 1, vAxis: 0, nx: 0, ny: 0, nz: -1, shade: 0.86 }, // -Z
 ];
 
-// 4-level vertex AO shading curve for crisp micro-voxel crevices
-const AO_CURVE = [0.55, 0.73, 0.88, 1.0];
+// 4-level vertex AO shading curve for ultra-crisp Minecraft Dungeons micro-voxel crevices
+const AO_CURVE = [0.48, 0.69, 0.87, 1.0];
 
 class GeometryBuilder {
   public positions: number[] = [];

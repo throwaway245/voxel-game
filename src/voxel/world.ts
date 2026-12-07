@@ -13,10 +13,13 @@ import {
   WORLD_VOXELS_Z,
   VoxelHit,
 } from './constants';
-import { BlockType, sampleBlockVoxel } from './blockTemplates';
-import { isSolidVoxel, isWaterVoxel, VOXEL } from './palette';
+import { BlockType, hash3, isPassableFloraBlock, sampleBlockVoxel } from './blockTemplates';
+import { isLavaVoxel, isSolidVoxel, isWaterVoxel, PALETTE, VOXEL } from './palette';
 
 export interface LightAnchor {
+  bx: number;
+  by: number;
+  bz: number;
   x: number;
   y: number;
   z: number;
@@ -24,6 +27,7 @@ export interface LightAnchor {
   intensity: number;
   distance: number;
   flicker: boolean;
+  haloScale: number;
 }
 
 export interface ChestRecord {
@@ -38,6 +42,52 @@ export interface CrateRecord {
   by: number;
   bz: number;
   hp: number;
+  maxHp: number;
+}
+
+export interface TntRecord {
+  bx: number;
+  by: number;
+  bz: number;
+}
+
+export interface PortalAnchor {
+  bx: number;
+  by: number;
+  bz: number;
+  unlocked: boolean;
+}
+
+export interface AnvilAnchor {
+  bx: number;
+  by: number;
+  bz: number;
+}
+
+interface VoxelUndoEntry {
+  idx: number;
+  prev: number;
+}
+
+interface BlockUndoEntry {
+  bIdx: number;
+  prevType: BlockType;
+  bx: number;
+  by: number;
+  bz: number;
+}
+
+export interface UndoBatch {
+  voxels: VoxelUndoEntry[];
+  blocks: BlockUndoEntry[];
+  label: string;
+}
+
+export interface CraterResult {
+  carvedCount: number;
+  sampleColors: number[];
+  triggeredTnt: TntRecord[];
+  brokenCrates: CrateRecord[];
 }
 
 export class VoxelWorld {
@@ -50,6 +100,14 @@ export class VoxelWorld {
   public lightAnchors: LightAnchor[] = [];
   public chests: ChestRecord[] = [];
   public crates: Map<string, CrateRecord> = new Map();
+  public tntBarrels: Map<string, TntRecord> = new Map();
+  public portal: PortalAnchor | null = null;
+  public anvil: AnvilAnchor | null = null;
+
+  public minimapVersion = 1;
+  private undoStack: UndoBatch[] = [];
+  private activeBatch: UndoBatch | null = null;
+  private activeBatchSeenVoxels = new Set<number>();
 
   constructor() {
     this.voxels = new Uint8Array(WORLD_VOXELS_X * WORLD_VOXELS_Y * WORLD_VOXELS_Z);
@@ -68,6 +126,63 @@ export class VoxelWorld {
     this.lightAnchors = [];
     this.chests = [];
     this.crates.clear();
+    this.tntBarrels.clear();
+    this.portal = null;
+    this.anvil = null;
+    this.undoStack = [];
+    this.activeBatch = null;
+    this.activeBatchSeenVoxels.clear();
+    this.minimapVersion++;
+  }
+
+  public get undoCount(): number {
+    return this.undoStack.length;
+  }
+
+  public beginUndoBatch(label: string): void {
+    this.activeBatch = { voxels: [], blocks: [], label };
+    this.activeBatchSeenVoxels.clear();
+  }
+
+  public commitUndoBatch(): void {
+    if (this.activeBatch && (this.activeBatch.voxels.length > 0 || this.activeBatch.blocks.length > 0)) {
+      this.undoStack.push(this.activeBatch);
+      if (this.undoStack.length > 40) {
+        this.undoStack.shift();
+      }
+    }
+    this.activeBatch = null;
+    this.activeBatchSeenVoxels.clear();
+  }
+
+  public undoLastBatch(): string | null {
+    const batch = this.undoStack.pop();
+    if (!batch) return null;
+
+    for (let i = batch.voxels.length - 1; i >= 0; i--) {
+      const { idx, prev } = batch.voxels[i];
+      const cur = this.voxels[idx];
+      if (cur !== prev) {
+        if (cur === 0 && prev !== 0) this.activeVoxelCount++;
+        else if (cur !== 0 && prev === 0) this.activeVoxelCount--;
+        this.voxels[idx] = prev;
+
+        const vx = idx % WORLD_VOXELS_X;
+        const rem = Math.floor(idx / WORLD_VOXELS_X);
+        const vz = rem % WORLD_VOXELS_Z;
+        const vy = Math.floor(rem / WORLD_VOXELS_Z);
+        this.markVoxelDirty(vx, vy, vz);
+      }
+    }
+
+    for (let i = batch.blocks.length - 1; i >= 0; i--) {
+      const { bIdx, prevType, bx, by, bz } = batch.blocks[i];
+      this.blockTypes[bIdx] = prevType;
+      this.syncBlockMetadata(bx, by, bz, prevType);
+    }
+
+    this.minimapVersion++;
+    return batch.label;
   }
 
   public blockKey(bx: number, by: number, bz: number): string {
@@ -134,7 +249,6 @@ export class VoxelWorld {
       this.chunkMaxY[chunkIdx] = Math.min(WORLD_VOXELS_Y, vy + 1);
     }
 
-    // Mark neighbor chunks dirty when modifying boundary voxels (for face culling + AO!)
     const lx = vx - cx * CHUNK_VOXELS_XZ;
     const lz = vz - cz * CHUNK_VOXELS_XZ;
     if (lx === 0) this.markChunkDirty(cx - 1, cz);
@@ -142,7 +256,6 @@ export class VoxelWorld {
     if (lz === 0) this.markChunkDirty(cx, cz - 1);
     else if (lz === CHUNK_VOXELS_XZ - 1) this.markChunkDirty(cx, cz + 1);
 
-    // Diagonal neighbor for AO corner accuracy
     if (lx === 0 && lz === 0) this.markChunkDirty(cx - 1, cz - 1);
     else if (lx === 0 && lz === CHUNK_VOXELS_XZ - 1) this.markChunkDirty(cx - 1, cz + 1);
     else if (lx === CHUNK_VOXELS_XZ - 1 && lz === 0) this.markChunkDirty(cx + 1, cz - 1);
@@ -155,6 +268,11 @@ export class VoxelWorld {
     const prev = this.voxels[idx];
     if (prev === voxelId) return false;
 
+    if (this.activeBatch && !this.activeBatchSeenVoxels.has(idx)) {
+      this.activeBatchSeenVoxels.add(idx);
+      this.activeBatch.voxels.push({ idx, prev });
+    }
+
     if (prev === 0 && voxelId !== 0) this.activeVoxelCount++;
     else if (prev !== 0 && voxelId === 0) this.activeVoxelCount--;
 
@@ -163,14 +281,172 @@ export class VoxelWorld {
     return true;
   }
 
+  public removeLightAnchorAt(bx: number, by: number, bz: number): boolean {
+    const before = this.lightAnchors.length;
+    this.lightAnchors = this.lightAnchors.filter(
+      (a) => !(a.bx === bx && a.by === by && a.bz === bz),
+    );
+    return this.lightAnchors.length !== before;
+  }
+
+  private syncBlockMetadata(bx: number, by: number, bz: number, type: BlockType): void {
+    const key = this.blockKey(bx, by, bz);
+    this.crates.delete(key);
+    this.tntBarrels.delete(key);
+    this.removeLightAnchorAt(bx, by, bz);
+
+    if (type !== BlockType.CHEST_GOLD && type !== BlockType.CHEST_GOLD_OPEN) {
+      this.chests = this.chests.filter((c) => !(c.bx === bx && c.by === by && c.bz === bz));
+    }
+
+    if (type === BlockType.WOOD_CRATE) {
+      this.crates.set(key, { bx, by, bz, hp: 2, maxHp: 2 });
+    } else if (type === BlockType.TNT_BARREL) {
+      this.tntBarrels.set(key, { bx, by, bz });
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.92,
+        z: bz + 0.5,
+        color: 0xff5a1f,
+        intensity: 1.1,
+        distance: 3.5,
+        flicker: true,
+        haloScale: 0.45,
+      });
+    } else if (type === BlockType.CHEST_GOLD) {
+      const exists = this.chests.some((c) => c.bx === bx && c.by === by && c.bz === bz);
+      if (!exists) {
+        this.chests.push({ bx, by, bz, opened: false });
+      }
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.65,
+        z: bz + 0.5,
+        color: 0xffe066,
+        intensity: 1.5,
+        distance: 4.2,
+        flicker: false,
+        haloScale: 0.85,
+      });
+    } else if (type === BlockType.TORCH_POST) {
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.92,
+        z: bz + 0.5,
+        color: 0xff9d3b,
+        intensity: 3.6,
+        distance: 7.8,
+        flicker: true,
+        haloScale: 0.9,
+      });
+    } else if (type === BlockType.CAMPFIRE) {
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.72,
+        z: bz + 0.5,
+        color: 0xff7b29,
+        intensity: 5.2,
+        distance: 10.5,
+        flicker: true,
+        haloScale: 1.35,
+      });
+    } else if (type === BlockType.SOUL_LANTERN || type === BlockType.CHISELED_RUNE) {
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.82,
+        z: bz + 0.5,
+        color: 0x38e5ff,
+        intensity: 3.1,
+        distance: 6.8,
+        flicker: false,
+        haloScale: 0.95,
+      });
+    } else if (type === BlockType.REDSTONE_RUNE) {
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.75,
+        z: bz + 0.5,
+        color: 0xff2e4c,
+        intensity: 3.5,
+        distance: 7.2,
+        flicker: true,
+        haloScale: 1.0,
+      });
+    } else if (type === BlockType.GLOW_MUSHROOM) {
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.75,
+        z: bz + 0.5,
+        color: 0x78ff9b,
+        intensity: 2.2,
+        distance: 5.8,
+        flicker: false,
+        haloScale: 0.95,
+      });
+    } else if (type === BlockType.PORTAL_CORE_OPEN) {
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.5,
+        z: bz + 0.5,
+        color: 0xc084fc,
+        intensity: 4.5,
+        distance: 9.0,
+        flicker: true,
+        haloScale: 1.5,
+      });
+    } else if (type === BlockType.ANVIL) {
+      this.anvil = { bx, by, bz };
+      this.lightAnchors.push({
+        bx,
+        by,
+        bz,
+        x: bx + 0.5,
+        y: by + 0.72,
+        z: bz + 0.5,
+        color: 0xff9a24,
+        intensity: 2.0,
+        distance: 4.5,
+        flicker: true,
+        haloScale: 0.65,
+      });
+    }
+  }
+
   /**
    * Stamps a complete 8×8×8 micro-voxel block at block coordinate (bx, by, bz).
    */
-  public setBlock(bx: number, by: number, bz: number, type: BlockType, registerGameplay = true): void {
-    if (!this.inBlockBounds(bx, by, bz)) return;
+  public setBlock(bx: number, by: number, bz: number, type: BlockType, registerGameplay = true): boolean {
+    if (!this.inBlockBounds(bx, by, bz)) return false;
 
     const bIdx = (by * WORLD_BLOCKS_Z + bz) * WORLD_BLOCKS_X + bx;
     const prevType = this.blockTypes[bIdx] as BlockType;
+    if (this.activeBatch) {
+      this.activeBatch.blocks.push({ bIdx, prevType, bx, by, bz });
+    }
     this.blockTypes[bIdx] = type;
 
     const baseX = bx * VOXELS_PER_BLOCK;
@@ -185,17 +461,21 @@ export class VoxelWorld {
         const rowOff = (yOff + vz) * WORLD_VOXELS_X + baseX;
         for (let lx = 0; lx < VOXELS_PER_BLOCK; lx++) {
           const val = sampleBlockVoxel(type, lx, ly, lz, bx, by, bz);
-          const prev = this.voxels[rowOff + lx];
+          const idx = rowOff + lx;
+          const prev = this.voxels[idx];
           if (prev !== val) {
+            if (this.activeBatch && !this.activeBatchSeenVoxels.has(idx)) {
+              this.activeBatchSeenVoxels.add(idx);
+              this.activeBatch.voxels.push({ idx, prev });
+            }
             if (prev === 0 && val !== 0) this.activeVoxelCount++;
             else if (prev !== 0 && val === 0) this.activeVoxelCount--;
-            this.voxels[rowOff + lx] = val;
+            this.voxels[idx] = val;
           }
         }
       }
     }
 
-    // Mark owning chunk and possible bordering chunks dirty
     const cx = Math.floor(baseX / CHUNK_VOXELS_XZ);
     const cz = Math.floor(baseZ / CHUNK_VOXELS_XZ);
     this.markChunkDirty(cx, cz);
@@ -216,57 +496,151 @@ export class VoxelWorld {
     if (bxInChunk === 3 && bzInChunk === 0) this.markChunkDirty(cx + 1, cz - 1);
     if (bxInChunk === 3 && bzInChunk === 3) this.markChunkDirty(cx + 1, cz + 1);
 
+    let lightChanged = false;
     if (registerGameplay) {
-      const key = this.blockKey(bx, by, bz);
-      if (prevType === BlockType.WOOD_CRATE && type !== BlockType.WOOD_CRATE) {
-        this.crates.delete(key);
-      }
-      if (type === BlockType.WOOD_CRATE) {
-        this.crates.set(key, { bx, by, bz, hp: 2 });
-      }
-      if (type === BlockType.CHEST_GOLD) {
-        const exists = this.chests.some((c) => c.bx === bx && c.by === by && c.bz === bz);
-        if (!exists) {
-          this.chests.push({ bx, by, bz, opened: false });
+      const beforeLights = this.lightAnchors.length;
+      this.syncBlockMetadata(bx, by, bz, type);
+      lightChanged =
+        this.lightAnchors.length !== beforeLights ||
+        type === BlockType.TORCH_POST ||
+        type === BlockType.CAMPFIRE ||
+        type === BlockType.SOUL_LANTERN ||
+        type === BlockType.CHISELED_RUNE ||
+        type === BlockType.REDSTONE_RUNE ||
+        type === BlockType.GLOW_MUSHROOM ||
+        type === BlockType.PORTAL_CORE_OPEN ||
+        type === BlockType.TNT_BARREL ||
+        type === BlockType.CHEST_GOLD ||
+        prevType === BlockType.TORCH_POST ||
+        prevType === BlockType.CAMPFIRE ||
+        prevType === BlockType.SOUL_LANTERN ||
+        prevType === BlockType.CHISELED_RUNE ||
+        prevType === BlockType.REDSTONE_RUNE ||
+        prevType === BlockType.GLOW_MUSHROOM;
+    }
+
+    this.minimapVersion++;
+    return lightChanged;
+  }
+
+  /**
+   * Chips real 1×1×1 micro-voxels off the top & corners of a damaged wooden supply crate!
+   */
+  public chipCrate(bx: number, by: number, bz: number): void {
+    const baseX = bx * VOXELS_PER_BLOCK;
+    const baseY = by * VOXELS_PER_BLOCK;
+    const baseZ = bz * VOXELS_PER_BLOCK;
+    for (let ly = 4; ly < 8; ly++) {
+      for (let lz = 0; lz < 8; lz++) {
+        for (let lx = 0; lx < 8; lx++) {
+          const edge = lx === 0 || lx === 7 || lz === 0 || lz === 7 || ly === 7;
+          if (!edge) continue;
+          if (hash3(baseX + lx, baseY + ly, baseZ + lz) < 0.34) {
+            this.setVoxel(baseX + lx, baseY + ly, baseZ + lz, VOXEL.AIR);
+          }
         }
-      }
-      if (type === BlockType.TORCH_POST) {
-        this.lightAnchors.push({
-          x: bx + 0.5,
-          y: by + 0.92,
-          z: bz + 0.5,
-          color: 0xff9d3b,
-          intensity: 3.4,
-          distance: 7.5,
-          flicker: true,
-        });
-      } else if (type === BlockType.CAMPFIRE) {
-        this.lightAnchors.push({
-          x: bx + 0.5,
-          y: by + 0.72,
-          z: bz + 0.5,
-          color: 0xff7b29,
-          intensity: 4.8,
-          distance: 9.5,
-          flicker: true,
-        });
-      } else if (type === BlockType.SOUL_LANTERN || type === BlockType.CHISELED_RUNE) {
-        this.lightAnchors.push({
-          x: bx + 0.5,
-          y: by + 0.85,
-          z: bz + 0.5,
-          color: 0x38e5ff,
-          intensity: 3.0,
-          distance: 6.5,
-          flicker: false,
-        });
       }
     }
   }
 
   /**
+   * Carves a genuine spherical micro-voxel explosion crater (Creeper / TNT blast!),
+   * preserving protected foundation (vy < 6), chests, portal frames, and the blacksmith anvil.
+   */
+  public carveCrater(
+    wx: number,
+    wy: number,
+    wz: number,
+    radiusVoxels: number,
+    scorch = true,
+  ): CraterResult {
+    const cx = Math.floor(wx * VOXELS_PER_BLOCK);
+    const cy = Math.floor(wy * VOXELS_PER_BLOCK);
+    const cz = Math.floor(wz * VOXELS_PER_BLOCK);
+    const rCeil = Math.ceil(radiusVoxels + 1);
+    const rSq = radiusVoxels * radiusVoxels;
+    const scorchSq = (radiusVoxels + 1.4) * (radiusVoxels + 1.4);
+
+    let carvedCount = 0;
+    const sampleColors: number[] = [];
+    const triggeredTnt: TntRecord[] = [];
+    const brokenCrates: CrateRecord[] = [];
+    const checkedBlocks = new Set<string>();
+
+    const isProtected = (bType: BlockType): boolean =>
+      bType === BlockType.CHEST_GOLD ||
+      bType === BlockType.CHEST_GOLD_OPEN ||
+      bType === BlockType.PORTAL_FRAME ||
+      bType === BlockType.PORTAL_CORE_LOCKED ||
+      bType === BlockType.PORTAL_CORE_OPEN ||
+      bType === BlockType.ANVIL ||
+      bType === BlockType.BRIDGE_PLANK_X ||
+      bType === BlockType.BRIDGE_PLANK_Z ||
+      bType === BlockType.WATER ||
+      bType === BlockType.SWAMP_WATER ||
+      bType === BlockType.LILY_WATER ||
+      bType === BlockType.SWAMP_LILY ||
+      bType === BlockType.LAVA;
+
+    for (let dy = -rCeil; dy <= rCeil; dy++) {
+      const vy = cy + dy;
+      if (vy < 9 || vy >= WORLD_VOXELS_Y) continue; // Keep deep earth intact so hero never falls through void
+      for (let dz = -rCeil; dz <= rCeil; dz++) {
+        const vz = cz + dz;
+        if (vz < 8 || vz >= WORLD_VOXELS_Z - 8) continue;
+        for (let dx = -rCeil; dx <= rCeil; dx++) {
+          const vx = cx + dx;
+          if (vx < 8 || vx >= WORLD_VOXELS_X - 8) continue;
+
+          const dSq = dx * dx + dy * dy * 1.3 + dz * dz;
+          if (dSq > scorchSq) continue;
+
+          const bx = vx >> 3;
+          const by = vy >> 3;
+          const bz = vz >> 3;
+          const bKey = `${bx},${by},${bz}`;
+          const bType = this.getBlockType(bx, by, bz);
+
+          if (!checkedBlocks.has(bKey) && dSq <= rSq * 1.45) {
+            checkedBlocks.add(bKey);
+            const tnt = this.tntBarrels.get(bKey);
+            if (tnt) {
+              triggeredTnt.push({ ...tnt });
+              this.setBlock(bx, by, bz, BlockType.AIR, true);
+              continue;
+            }
+            const crate = this.crates.get(bKey);
+            if (crate) {
+              brokenCrates.push({ ...crate });
+              this.setBlock(bx, by, bz, BlockType.AIR, true);
+              continue;
+            }
+          }
+
+          if (isProtected(bType)) continue;
+          const id = this.getVoxelUnsafe(vx, vy, vz);
+          if (id === VOXEL.AIR || isWaterVoxel(id) || isLavaVoxel(id)) continue;
+
+          const jitter = (hash3(vx, vy, vz) - 0.5) * 2.2;
+          if (dSq + jitter <= rSq) {
+            if (sampleColors.length < 24 && Math.random() < 0.25) {
+              sampleColors.push(PALETTE[id].hex);
+            }
+            this.setVoxel(vx, vy, vz, VOXEL.AIR);
+            carvedCount++;
+          } else if (scorch && Math.random() < 0.45 && PALETTE[id].kind === 1) {
+            this.setVoxel(vx, vy, vz, hash3(vx, vy + 7, vz) < 0.55 ? VOXEL.CHARRED_WOOD : VOXEL.SLATE_DARK);
+          }
+        }
+      }
+    }
+
+    if (carvedCount > 0) this.minimapVersion++;
+    return { carvedCount, sampleColors, triggeredTnt, brokenCrates };
+  }
+
+  /**
    * 3D DDA raycast directly through the 224×56×224 micro-voxel grid (Amanatides & Woo).
-   * Returns the exact micro-voxel hit, parent 8×8×8 block, local offset [0..7], and face normal.
    */
   public raycast(
     origin: THREE.Vector3,
@@ -274,7 +648,6 @@ export class VoxelWorld {
     maxDistance = 90,
     includeWater = false,
   ): VoxelHit | null {
-    // Convert world space (1.0 = 1 block = 8 voxels) into voxel grid space (1.0 = 1 voxel)
     const ox = origin.x * VOXELS_PER_BLOCK;
     const oy = origin.y * VOXELS_PER_BLOCK;
     const oz = origin.z * VOXELS_PER_BLOCK;
@@ -285,7 +658,6 @@ export class VoxelWorld {
 
     const maxT = maxDistance * VOXELS_PER_BLOCK;
 
-    // Clip ray to world AABB [0, WORLD_VOXELS]
     let tMin = 0;
     let tMax = maxT;
 
@@ -420,12 +792,34 @@ export class VoxelWorld {
     return null;
   }
 
+  public hasLineOfSight(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): boolean {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const dz = z1 - z0;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist < 0.4) return true;
+    const steps = Math.ceil(dist * 4);
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const vx = Math.floor((x0 + dx * t) * VOXELS_PER_BLOCK);
+      const vy = Math.floor((y0 + dy * t) * VOXELS_PER_BLOCK);
+      const vz = Math.floor((z0 + dz * t) * VOXELS_PER_BLOCK);
+      const id = this.getVoxel(vx, vy, vz);
+      if (isSolidVoxel(id)) {
+        const bType = this.getBlockType(vx >> 3, vy >> 3, vz >> 3);
+        if (!isPassableFloraBlock(bType) && bType !== BlockType.IRON_BARS) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   /**
    * Computes walkable ground height (in block units) at (wx, wz) relative to an actor's current foot Y.
-   * Respects 8×8×8 micro-voxel stairs, bridges, flagstones, and blocks movement into walls/water.
    */
-  public queryWalkableHeight(wx: number, wz: number, currentFootY: number): number | null {
-    if (wx < 0.45 || wx > WORLD_BLOCKS_X - 0.45 || wz < 0.45 || wz > WORLD_BLOCKS_Z - 0.45) {
+  public queryWalkableHeight(wx: number, wz: number, currentFootY: number, radiusVox = 1): number | null {
+    if (wx < 0.55 || wx > WORLD_BLOCKS_X - 0.55 || wz < 0.55 || wz > WORLD_BLOCKS_Z - 0.55) {
       return null;
     }
 
@@ -433,13 +827,10 @@ export class VoxelWorld {
     const vzCenter = Math.floor(wz * VOXELS_PER_BLOCK);
     const currentVy = Math.round(currentFootY * VOXELS_PER_BLOCK);
 
-    // Maximum step-up: 4 micro-voxels (0.5 blocks — easily handles 2-voxel stairs & ledges)
-    // Maximum drop-down: 10 micro-voxels (1.25 blocks)
     const maxStepUp = 4;
     const minCheckVy = Math.max(1, currentVy - 10);
     const maxCheckVy = Math.min(WORLD_VOXELS_Y - 12, currentVy + maxStepUp);
 
-    // First find solid ground under center (and small 1-voxel cross so bridge plank gaps don't trip hero!)
     const offsets = [
       [0, 0],
       [1, 0],
@@ -449,7 +840,7 @@ export class VoxelWorld {
     ];
 
     let bestSurfaceVy = -1;
-    let hitWaterAtTop = false;
+    let hitHazardAtTop = false;
 
     for (const [ox, oz] of offsets) {
       const vx = vxCenter + ox;
@@ -460,18 +851,11 @@ export class VoxelWorld {
         const vId = this.getVoxelUnsafe(vx, vy, vz);
         if (vId === VOXEL.AIR) continue;
 
-        // Ignore passable flora (flowers, tall grass, mushrooms)
         const bType = this.getBlockType(vx >> 3, vy >> 3, vz >> 3);
-        if (
-          bType === BlockType.TALL_GRASS ||
-          bType === BlockType.FLOWER_PATCH ||
-          bType === BlockType.MUSHROOM_CLUSTER
-        ) {
-          continue;
-        }
+        if (isPassableFloraBlock(bType)) continue;
 
-        if (isWaterVoxel(vId)) {
-          if (ox === 0 && oz === 0) hitWaterAtTop = true;
+        if (isWaterVoxel(vId) || isLavaVoxel(vId)) {
+          if (ox === 0 && oz === 0) hitHazardAtTop = true;
           break;
         }
 
@@ -486,27 +870,21 @@ export class VoxelWorld {
     }
 
     if (bestSurfaceVy < 0) return null;
-    if (hitWaterAtTop && bestSurfaceVy <= currentVy - 2) return null;
+    if (hitHazardAtTop && bestSurfaceVy <= currentVy - 2) return null;
 
-    // Check head/body clearance (from bestSurfaceVy + 2 up to bestSurfaceVy + 11) in a 3×3 micro-voxel radius
-    for (let dy = 2; dy <= 10; dy += 2) {
+    // Check head/body clearance
+    for (let dy = 3; dy <= 10; dy += 2) {
       const checkVy = bestSurfaceVy + dy;
       if (checkVy >= WORLD_VOXELS_Y) continue;
-      for (let ox = -1; ox <= 1; ox++) {
-        for (let oz = -1; oz <= 1; oz++) {
+      for (let ox = -radiusVox; ox <= radiusVox; ox++) {
+        for (let oz = -radiusVox; oz <= radiusVox; oz++) {
           const vx = vxCenter + ox;
           const vz = vzCenter + oz;
           if (!this.inVoxelBounds(vx, checkVy, vz)) return null;
           const vId = this.getVoxelUnsafe(vx, checkVy, vz);
           if (isSolidVoxel(vId)) {
             const bType = this.getBlockType(vx >> 3, checkVy >> 3, vz >> 3);
-            if (
-              bType === BlockType.TALL_GRASS ||
-              bType === BlockType.FLOWER_PATCH ||
-              bType === BlockType.MUSHROOM_CLUSTER
-            ) {
-              continue;
-            }
+            if (isPassableFloraBlock(bType)) continue;
             return null;
           }
         }
@@ -516,9 +894,6 @@ export class VoxelWorld {
     return bestSurfaceVy * VOXEL_SIZE;
   }
 
-  /**
-   * Finds the topmost walkable ground Y at (wx, wz) from sky downward (for initial spawns).
-   */
   public findTopWalkableY(wx: number, wz: number): number {
     const vx = Math.max(0, Math.min(WORLD_VOXELS_X - 1, Math.floor(wx * VOXELS_PER_BLOCK)));
     const vz = Math.max(0, Math.min(WORLD_VOXELS_Z - 1, Math.floor(wz * VOXELS_PER_BLOCK)));
@@ -530,15 +905,53 @@ export class VoxelWorld {
       if (
         bType === BlockType.OAK_LEAVES ||
         bType === BlockType.PINE_LEAVES ||
-        bType === BlockType.TALL_GRASS ||
-        bType === BlockType.FLOWER_PATCH
+        bType === BlockType.TENT_CANOPY ||
+        isPassableFloraBlock(bType)
       ) {
         continue;
       }
-      if (isSolidVoxel(id)) {
+      if (isSolidVoxel(id) && !isLavaVoxel(id)) {
         return (vy + 1) * VOXEL_SIZE;
       }
     }
     return 1.0;
+  }
+
+  /**
+   * Generates a crisp 56×56 RGBA top-down terrain texture representing the micro-voxel world.
+   */
+  public buildMinimapPixels(resolution = 56): Uint8ClampedArray {
+    const data = new Uint8ClampedArray(resolution * resolution * 4);
+    const step = WORLD_VOXELS_X / resolution;
+
+    for (let py = 0; py < resolution; py++) {
+      const vz = Math.min(WORLD_VOXELS_Z - 1, Math.floor((py + 0.5) * step));
+      for (let px = 0; px < resolution; px++) {
+        const vx = Math.min(WORLD_VOXELS_X - 1, Math.floor((px + 0.5) * step));
+        let r = 20;
+        let g = 22;
+        let b = 26;
+
+        for (let vy = WORLD_VOXELS_Y - 1; vy >= 0; vy--) {
+          const id = this.getVoxelUnsafe(vx, vy, vz);
+          if (id === VOXEL.AIR) continue;
+          const mat = PALETTE[id];
+          // Elevation relief shading for crisp readability of terraces, walls & rivers
+          const elevShade = 0.72 + Math.min(0.45, (vy / WORLD_VOXELS_Y) * 0.72);
+          r = Math.min(255, Math.round(mat.r * 255 * elevShade));
+          g = Math.min(255, Math.round(mat.g * 255 * elevShade));
+          b = Math.min(255, Math.round(mat.b * 255 * elevShade));
+          break;
+        }
+
+        const out = (py * resolution + px) * 4;
+        data[out] = r;
+        data[out + 1] = g;
+        data[out + 2] = b;
+        data[out + 3] = 255;
+      }
+    }
+
+    return data;
   }
 }
